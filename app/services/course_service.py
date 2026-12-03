@@ -176,6 +176,8 @@ def create_course_from_parsed_data(
         is_paid=str(course_data.get('is_paid', 'false')).lower() == 'true',
         is_certificate_paid=str(course_data.get('is_certificate_paid', 'false')).lower() == 'true',
         certificate_price=float(course_data.get('certificate_price', 0)),
+        require_all_lessons_completed=str(course_data.get('require_all_lessons_completed', 'true')).lower() == 'true',
+        require_assignment_approval=str(course_data.get('require_assignment_approval', 'false')).lower() == 'true',
         status=course_data.get('status', models.CourseStatus.DRAFT),
         passing_score=int(course_data.get('passing_score', 70)),
         instructor_id=instructor_id,
@@ -233,6 +235,10 @@ def update_course_curriculum_from_parsed_data(
             db_course.passing_score = int(course_data['passing_score'])
         except (ValueError, TypeError):
             pass
+    if 'require_all_lessons_completed' in course_data:
+        db_course.require_all_lessons_completed = str(course_data['require_all_lessons_completed']).lower() == 'true'
+    if 'require_assignment_approval' in course_data:
+        db_course.require_assignment_approval = str(course_data['require_assignment_approval']).lower() == 'true'
 
     # Delete existing curriculum (preserving course wishlists)
     _purge_course_curriculum_and_media(db, course_id, purge_wishlists=False)
@@ -492,6 +498,8 @@ def _handle_submission_approved(db: Session, submission, assignment, course_id):
                 lesson_id=assignment.lesson_id
             )
             db.add(completion)
+
+    db.flush()
 
     if course_id:
         completion_engine.check_course_completion(db, submission.user_id, course_id)

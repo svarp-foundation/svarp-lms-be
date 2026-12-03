@@ -505,6 +505,11 @@ def create_course(
     db: Session = Depends(database.get_db),
     current_user: models.User = Depends(auth.require_admin)
 ):
+    if course.is_certificate_paid and (course.certificate_price or 0) <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Certificate fee must be greater than 0 when Paid Certificate is enabled."
+        )
     course_data = course.dict(exclude={"discounted_price", "instructor_name"})
     db_course = models.Course(**course_data, status=models.CourseStatus.DRAFT, is_deleted=False)
     db.add(db_course)
@@ -627,6 +632,12 @@ def update_course(
 
     for key, value in update_data.items():
         setattr(db_course, key, value)
+
+    if db_course.is_certificate_paid and (db_course.certificate_price or 0) <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Certificate fee must be greater than 0 when Paid Certificate is enabled."
+        )
 
     db.commit()
     db.refresh(db_course)

@@ -139,12 +139,21 @@ def list_instructor_courses(
     )
 
 
+def _validate_certificate_pricing(is_certificate_paid: bool, certificate_price: Optional[float]):
+    if is_certificate_paid and (certificate_price or 0) <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Certificate fee must be greater than 0 when Paid Certificate is enabled."
+        )
+
+
 @router.post("/courses", response_model=schemas.Course)
 def create_instructor_course(
     course: schemas.CourseCreate,
     db: Session = Depends(database.get_db),
     current_user: schemas.User = Depends(auth.require_instructor)
 ):
+    _validate_certificate_pricing(bool(course.is_certificate_paid), course.certificate_price)
     course_dict = course.dict(exclude={"discounted_price", "instructor_name"})
     course_dict["instructor_id"] = str(current_user.id)
     if "status" not in course_dict or not course_dict["status"]:
@@ -285,6 +294,8 @@ def update_instructor_course(
     update_data = course_update.dict(exclude_unset=True)
     for key, value in update_data.items():
         setattr(course, key, value)
+
+    _validate_certificate_pricing(bool(course.is_certificate_paid), course.certificate_price)
 
     db.commit()
     db.refresh(course)
@@ -674,26 +685,15 @@ def review_instructor_submission(
     db: Session = Depends(database.get_db),
     current_user: schemas.User = Depends(auth.require_instructor)
 ):
-    sub = db.query(models.Submission).filter(models.Submission.id == submission_id).first()
-    if not sub:
-        raise HTTPException(status_code=404, detail="Submission not found")
-
-    course = sub.assignment.course if sub.assignment else None
-    if course:
-        _check_course_ownership(course, current_user)
-
-    sub.status = review_data.status
-    sub.grade = review_data.grade
-    sub.feedback = review_data.feedback
-    db.commit()
-    db.refresh(sub)
-
-    # If approved, check if learner completed all requirements to issue certificate
-    if sub.status == models.SubmissionStatus.APPROVED and course:
-        try:
-            completion_engine.check_course_completion(db, sub.user_id, course.id)
-        except Exception as e:
-            print(f"[instructor_review] Certificate check warning: {e}")
+    sub = course_service.review_submission(
+        db=db,
+        submission_id=submission_id,
+        status_str=review_data.status,
+        grade=review_data.grade,
+        feedback=review_data.feedback,
+        current_user_role=current_user.role,
+        current_user_id=current_user.id,
+    )
 
     return {
         "message": "Submission reviewed successfully",

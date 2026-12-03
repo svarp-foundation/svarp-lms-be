@@ -99,6 +99,7 @@ def create_course_payment_order(
             models.CoursePayment.user_id == current_user.id,
             models.CoursePayment.course_id == payment_data.course_id,
             models.CoursePayment.status == "success",
+            models.CoursePayment.payment_type == "certificate",
         ).first()
         if existing_cert_payment:
             raise HTTPException(status_code=400, detail="Certificate fee has already been paid for this course")

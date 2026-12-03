@@ -353,6 +353,8 @@ class CourseContent(BaseModel):
     passing_score: Optional[int] = 70
     modules: List[ModuleStatus] = []
     progress: int
+    require_all_lessons_completed: bool = True
+    require_assignment_approval: bool = False
     require_final_assignment: bool = False
     final_assignment: Optional[AssignmentDetail] = None
     is_paid: Optional[bool] = False
@@ -361,6 +363,8 @@ class CourseContent(BaseModel):
     certificate_price: Optional[float] = 0.0
     is_certificate_purchased: Optional[bool] = False
     certificate_locked_for_payment: Optional[bool] = False
+    certificate_eligible: bool = False
+    certificate_block_reason: Optional[str] = None
     certificate_pdf_url: Optional[str] = None
     certificate_code: Optional[str] = None
     profile_picture_url: Optional[str] = None

@@ -1,9 +1,9 @@
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from . import models, schemas
 from .certificate_generator import generate_certificate_code
 from fastapi import HTTPException
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 
 
 def calculate_dynamic_progress(db: Session, user_id: str, course_id: int) -> int:
@@ -136,6 +136,108 @@ def calculate_dynamic_progress_batch(db: Session, user_id: str, course_ids: List
 
     return result
 
+def _get_course_assignments(db: Session, course_id: int) -> List[models.Assignment]:
+    """Return all assignments belonging to a course (direct or via module/lesson)."""
+    return (
+        db.query(models.Assignment)
+        .outerjoin(models.Lesson, models.Lesson.id == models.Assignment.lesson_id)
+        .outerjoin(models.Module, models.Module.id == models.Lesson.module_id)
+        .filter(
+            or_(
+                models.Assignment.course_id == course_id,
+                models.Module.course_id == course_id,
+            )
+        )
+        .all()
+    )
+
+
+def has_paid_certificate(db: Session, user_id: str, course_id: int) -> bool:
+    """Return True if the user has a successful certificate payment for this course."""
+    return bool(
+        db.query(models.CoursePayment.id)
+        .filter(
+            models.CoursePayment.user_id == str(user_id),
+            models.CoursePayment.course_id == course_id,
+            models.CoursePayment.status == "success",
+            models.CoursePayment.payment_type == "certificate",
+        )
+        .first()
+    )
+
+
+def get_curriculum_block_reason(
+    db: Session,
+    user_id: str,
+    course: models.Course,
+) -> Optional[str]:
+    """Return a human-readable reason if curriculum/assignment rules block certification."""
+    uid = str(user_id)
+
+    if course.require_all_lessons_completed:
+        progress = calculate_dynamic_progress(db, uid, course.id)
+        if progress < 100:
+            return "Course curriculum must be 100% completed to claim your certificate."
+
+    if course.require_assignment_approval:
+        assignments = _get_course_assignments(db, course.id)
+        for assignment in assignments:
+            approved = (
+                db.query(models.Submission.id)
+                .filter(
+                    models.Submission.assignment_id == assignment.id,
+                    models.Submission.user_id == uid,
+                    models.Submission.status == models.SubmissionStatus.APPROVED,
+                )
+                .first()
+            )
+            if not approved:
+                pending = (
+                    db.query(models.Submission.id)
+                    .filter(
+                        models.Submission.assignment_id == assignment.id,
+                        models.Submission.user_id == uid,
+                        models.Submission.status.in_([
+                            models.SubmissionStatus.SUBMITTED,
+                            models.SubmissionStatus.UNDER_REVIEW,
+                        ]),
+                    )
+                    .first()
+                )
+                if pending:
+                    return "All assignments must be evaluated and approved by the instructor before certification."
+                return "All course assignments must be submitted and approved before certification."
+
+    if course.require_final_assignment:
+        db_final = db.query(models.Assignment).filter(
+            models.Assignment.course_id == course.id,
+            models.Assignment.lesson_id == None,
+        ).first()
+        if db_final:
+            allowed_statuses = (
+                [models.SubmissionStatus.APPROVED]
+                if course.require_assignment_approval
+                else [
+                    models.SubmissionStatus.APPROVED,
+                    models.SubmissionStatus.SUBMITTED,
+                    models.SubmissionStatus.UNDER_REVIEW,
+                ]
+            )
+            submission = (
+                db.query(models.Submission.id)
+                .filter(
+                    models.Submission.assignment_id == db_final.id,
+                    models.Submission.user_id == uid,
+                    models.Submission.status.in_(allowed_statuses),
+                )
+                .first()
+            )
+            if not submission:
+                return "Final assignment must be completed before certification."
+
+    return None
+
+
 def check_course_completion(db: Session, user_id: int, course_id: int):
     """
     Evaluates completion rules.
@@ -143,103 +245,53 @@ def check_course_completion(db: Session, user_id: int, course_id: int):
     """
     course = db.query(models.Course).filter(models.Course.id == course_id).first()
     if not course:
-        return
+        return None
 
-    # 1. Check if certificate already exists
+    uid = str(user_id)
+
+    # 1. Check if an active (non-revoked) certificate already exists
     existing_cert = db.query(models.Certificate).filter(
-        models.Certificate.user_id == user_id,
-        models.Certificate.course_id == course_id
+        models.Certificate.user_id == uid,
+        models.Certificate.course_id == course_id,
+        models.Certificate.revoked_at == None,
     ).first()
-    
+
     if existing_cert:
-        return  # Already completed
+        return existing_cert
 
-    # 2. Check Rule: All Lessons Completed
-    if course.require_all_lessons_completed:
-        progress = calculate_dynamic_progress(db, user_id, course_id)
-        if progress < 100:
-            return # Missing lessons
-
-    # 3. Check Rule: All Assignments Completed / Submitted (Non-rejected)
-    if course.require_assignment_approval:
-        assignments = db.query(models.Assignment).filter(
-            models.Assignment.course_id == course_id
-        ).all()
-        
-        for assignment in assignments:
-            submission = db.query(models.Submission).filter(
-                models.Submission.assignment_id == assignment.id,
-                models.Submission.user_id == user_id,
-                models.Submission.status.in_([
-                    models.SubmissionStatus.APPROVED,
-                    models.SubmissionStatus.SUBMITTED,
-                    models.SubmissionStatus.UNDER_REVIEW
-                ])
-            ).first()
-            if not submission:
-                return # Missing a valid submission
-
-    # 4. Check Final Assignment (Course-Level Assignment)
-    if course.require_final_assignment:
-        db_final = db.query(models.Assignment).filter(
-            models.Assignment.course_id == course_id,
-            models.Assignment.lesson_id == None
-        ).first()
-        if db_final:
-            submission = db.query(models.Submission).filter(
-                models.Submission.assignment_id == db_final.id,
-                models.Submission.user_id == user_id,
-                models.Submission.status.in_([
-                    models.SubmissionStatus.APPROVED,
-                    models.SubmissionStatus.SUBMITTED,
-                    models.SubmissionStatus.UNDER_REVIEW
-                ])
-            ).first()
-            if not submission:
-                return # Final Assignment not submitted yet
+    # 2-4. Check curriculum, assignment approval, and final assignment rules
+    if get_curriculum_block_reason(db, uid, course):
+        return None
 
     # --- SUCCESS! TRIGGER CERTIFICATE ---
-    
-    user = db.query(models.User).filter(models.User.id == str(user_id)).first()
+    user = db.query(models.User).filter(models.User.id == uid).first()
     if not user:
-        user = db.query(models.User).filter(models.User.email == str(user_id)).first()
+        user = db.query(models.User).filter(models.User.email == uid).first()
     if not user:
         return None
 
-
-    # Check paid certificate requirement:
-    # If the course requires a paid certificate, verify payment or active SVARP membership
-    if course.is_certificate_paid and (course.certificate_price or 0) > 0:
-        from . import utils
-        user_data = utils.fetch_user_membership(user.email)
-        if not utils.is_active_member(user_data):
-            has_paid_cert = db.query(models.CoursePayment.id).filter(
-                models.CoursePayment.user_id == user.id,
-                models.CoursePayment.course_id == course_id,
-                models.CoursePayment.status == "success"
-            ).first()
-            if not has_paid_cert:
-                print(f"[completion_engine] Certificate payment required for course {course_id}, user {user.email}")
-                return None
-
-    # Check profile verification if SVARP membership is connected
+    # Check paid certificate requirement and profile readiness
     from . import utils
-
     user_data = utils.fetch_user_membership(user.email)
+
+    if course.is_certificate_paid and (course.certificate_price or 0) > 0:
+        if not utils.is_active_member(user_data) and not has_paid_certificate(db, user.id, course_id):
+            print(f"[completion_engine] Certificate payment required for course {course_id}, user {user.email}")
+            return None
+
     if user_data:
         readiness = user_data.get("payment_readiness")
         if isinstance(readiness, dict) and readiness.get("ready") is False:
             print(f"[completion_engine] Profile explicitly not ready for certificate: {user.email}")
             return None
-    
-    from .certificate_generator import generate_certificate_code
+
     cert_code = generate_certificate_code()
-    
+
     new_cert = models.Certificate(
         user_id=user.id,
         course_id=course_id,
         certificate_code=cert_code,
-        pdf_url=f"/media/{cert_code}.pdf"
+        pdf_url=f"/media/{cert_code}.pdf",
     )
     db.add(new_cert)
     db.commit()

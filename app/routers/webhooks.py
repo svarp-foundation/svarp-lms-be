@@ -5,7 +5,7 @@ import json
 from fastapi import APIRouter, Depends, Request, HTTPException, status
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app import models
+from app import models, completion_engine
 
 logger = logging.getLogger("svarp-lms.webhooks")
 
@@ -63,5 +63,8 @@ async def payment_webhook(request: Request, db: Session = Depends(get_db)):
                 db.add(new_enrollment)
                 db.commit()
                 logger.info(f"Student {course_payment.user_id} enrolled in course {course_payment.course_id} via webhook")
+
+            if course_payment.payment_type == "certificate":
+                completion_engine.check_course_completion(db, course_payment.user_id, course_payment.course_id)
 
     return {"status": "success"}

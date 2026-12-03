@@ -1,6 +1,7 @@
 import os
 import requests
 from fastapi import APIRouter, Depends, HTTPException, status, Body
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 from typing import List, Optional
 from sqlalchemy.sql import func
@@ -63,11 +64,15 @@ def enroll_course(
         # Check membership first - members get it for free
         user_data = utils.fetch_user_membership(current_user.email)
         if not utils.is_active_member(user_data):
-            # Non-members must have a completed payment
+            # Non-members must have a completed course enrollment payment
             completed_payment = db.query(models.CoursePayment).filter(
                 models.CoursePayment.user_id == current_user.id,
                 models.CoursePayment.course_id == course_id,
                 models.CoursePayment.status == "success",
+                or_(
+                    models.CoursePayment.payment_type == "course_enrollment",
+                    models.CoursePayment.payment_type == None,
+                ),
             ).first()
             if not completed_payment:
                 raise HTTPException(
@@ -532,19 +537,18 @@ def get_course_content(
             profile_picture_url = "/media/profile-picture"
         verification_readiness = user_data.get("payment_readiness")
 
+    # Check curriculum & assignment completion rules
+    block_reason = completion_engine.get_curriculum_block_reason(db, current_user.id, course)
+    is_eligible = block_reason is None
+
     # Determine if certificate is paid, purchased, or locked for payment
     is_cert_paid = bool(course.is_certificate_paid and (course.certificate_price or 0) > 0)
     is_member = utils.is_active_member(user_data)
     is_cert_purchased = is_member
     if is_cert_paid and not is_member:
-        paid_record = db.query(models.CoursePayment.id).filter(
-            models.CoursePayment.user_id == current_user.id,
-            models.CoursePayment.course_id == course_id,
-            models.CoursePayment.status == "success"
-        ).first()
-        is_cert_purchased = bool(paid_record)
+        is_cert_purchased = completion_engine.has_paid_certificate(db, current_user.id, course_id)
 
-    certificate_locked_for_payment = bool(is_cert_paid and not is_cert_purchased and prog >= 100 and not cert)
+    certificate_locked_for_payment = bool(is_cert_paid and not is_cert_purchased and is_eligible and not cert)
 
     # Fetch Final Assignment if required
     final_assignment = None
@@ -560,6 +564,8 @@ def get_course_content(
         passing_score=course.passing_score,
         modules=modules_data,
         progress=prog,
+        require_all_lessons_completed=bool(course.require_all_lessons_completed),
+        require_assignment_approval=bool(course.require_assignment_approval),
         require_final_assignment=course.require_final_assignment,
         final_assignment=schemas.AssignmentDetail.model_validate(final_assignment, from_attributes=True) if final_assignment else None,
         is_paid=course.is_paid,
@@ -568,6 +574,8 @@ def get_course_content(
         certificate_price=course.certificate_price or 0.0,
         is_certificate_purchased=is_cert_purchased,
         certificate_locked_for_payment=certificate_locked_for_payment,
+        certificate_eligible=is_eligible,
+        certificate_block_reason=block_reason,
         certificate_pdf_url=cert.pdf_url if cert else None,
         certificate_code=cert.certificate_code if cert else None,
         profile_picture_url=profile_picture_url,
@@ -673,22 +681,15 @@ def claim_course_certificate(
     ).first()
 
     if not cert:
-        progress = completion_engine.calculate_dynamic_progress(db, current_user.id, course_id)
-        if progress < 100:
-            raise HTTPException(
-                status_code=400,
-                detail="Course curriculum must be 100% completed to claim your certificate."
-            )
+        block_reason = completion_engine.get_curriculum_block_reason(db, current_user.id, course)
+        if block_reason:
+            raise HTTPException(status_code=400, detail=block_reason)
 
         # Check paid certificate requirement
         if course.is_certificate_paid and (course.certificate_price or 0) > 0:
             user_data = utils.fetch_user_membership(current_user.email)
             if not utils.is_active_member(user_data):
-                has_paid_cert = db.query(models.CoursePayment.id).filter(
-                    models.CoursePayment.user_id == current_user.id,
-                    models.CoursePayment.course_id == course_id,
-                    models.CoursePayment.status == "success"
-                ).first()
+                has_paid_cert = completion_engine.has_paid_certificate(db, current_user.id, course_id)
                 if not has_paid_cert:
                     raise HTTPException(
                         status_code=402,
@@ -697,17 +698,10 @@ def claim_course_certificate(
 
         cert = completion_engine.check_course_completion(db, current_user.id, course_id)
         if not cert:
-            from ..certificate_generator import generate_certificate_code
-            code = generate_certificate_code()
-            cert = models.Certificate(
-                user_id=current_user.id,
-                course_id=course_id,
-                certificate_code=code,
-                pdf_url=f"/media/{code}.pdf"
+            raise HTTPException(
+                status_code=403,
+                detail="Profile verification is required before your certificate can be issued."
             )
-            db.add(cert)
-            db.commit()
-            db.refresh(cert)
 
     return {
         "id": cert.id,

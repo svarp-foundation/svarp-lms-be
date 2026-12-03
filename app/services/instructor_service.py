@@ -83,6 +83,8 @@ def list_instructor_courses_with_counts(
             "status": c.status,
             "is_paid": c.is_paid,
             "price": c.price,
+            "is_certificate_paid": c.is_certificate_paid,
+            "certificate_price": c.certificate_price,
             "passing_score": c.passing_score,
             "require_all_lessons_completed": c.require_all_lessons_completed,
             "require_assignment_approval": c.require_assignment_approval,
