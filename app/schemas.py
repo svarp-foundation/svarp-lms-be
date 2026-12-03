@@ -296,6 +296,24 @@ class SampleCertificateRequest(BaseModel):
     progress: Optional[int] = 100
     include_syllabus: Optional[bool] = False
 
+
+class AdminCertificateOut(BaseModel):
+    id: int
+    user_id: Union[int, str]
+    student_name: str
+    student_email: str
+    course_id: int
+    course_title: str
+    certificate_code: str
+    issued_at: Optional[datetime] = None
+    pdf_url: Optional[str] = None
+    revoked_at: Optional[datetime] = None
+    revoked_reason: Optional[str] = None
+    status: str
+
+    class Config:
+        orm_mode = True
+
 class QuizQuestionOut(BaseModel):
     question: str
     options: List[str] = []

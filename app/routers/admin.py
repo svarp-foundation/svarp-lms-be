@@ -1160,6 +1160,15 @@ async def bulk_enroll_users(
 
 # ── Certificate Management ───────────────────────────────────────────────────
 
+@router.get("/certificates", response_model=List[schemas.AdminCertificateOut])
+def list_all_certificates(
+    db: Session = Depends(database.get_db),
+    current_user: models.User = Depends(auth.require_admin),
+):
+    """List all generated certificates across the platform."""
+    return admin_service.list_certificates_with_details(db)
+
+
 @router.post("/certificates/{certificate_id}/revoke")
 def revoke_certificate(
     certificate_id: int,

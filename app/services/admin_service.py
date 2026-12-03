@@ -1676,6 +1676,43 @@ def list_submissions_with_details(
     return result
 
 
+def list_certificates_with_details(db: Session) -> list:
+    """
+    List all generated certificates across the platform with eager-loaded
+    learner and course metadata, ordered by most recently issued first.
+    """
+    certs = (
+        db.query(models.Certificate)
+        .options(
+            joinedload(models.Certificate.user),
+            joinedload(models.Certificate.course),
+        )
+        .order_by(models.Certificate.issued_at.desc(), models.Certificate.id.desc())
+        .all()
+    )
+
+    result = []
+    for cert in certs:
+        student_name = cert.user.full_name if cert.user and cert.user.full_name else "Unknown Learner"
+        student_email = cert.user.email if cert.user and cert.user.email else "—"
+        course_title = cert.course.title if cert.course and cert.course.title else "Unknown Course"
+        result.append({
+            "id": cert.id,
+            "user_id": cert.user_id,
+            "student_name": student_name,
+            "student_email": student_email,
+            "course_id": cert.course_id,
+            "course_title": course_title,
+            "certificate_code": cert.certificate_code,
+            "issued_at": cert.issued_at,
+            "pdf_url": cert.pdf_url or f"/media/{cert.certificate_code}.pdf",
+            "revoked_at": cert.revoked_at,
+            "revoked_reason": cert.revoked_reason,
+            "status": "revoked" if cert.revoked_at else "active",
+        })
+    return result
+
+
 def generate_sample_certificate(
     course_title: str,
     student_name: str = "John Doe",
