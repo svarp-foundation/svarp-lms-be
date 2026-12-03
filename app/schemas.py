@@ -422,6 +422,7 @@ class CoursePaymentAdmin(BaseModel):
     amount: float
     currency: str
     status: str
+    payment_type: Optional[str] = "course_enrollment"
     created_at: datetime
     class Config:
         orm_mode = True

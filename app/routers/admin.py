@@ -42,10 +42,11 @@ async def get_admin_stats(
 @router.get("/analytics")
 async def get_admin_analytics(
     refresh: bool = Query(False),
+    range: str = Query("all", pattern="^(30d|6m|12m|all)$"),
     db: Session = Depends(database.get_db),
     current_user: models.User = Depends(auth.require_admin)
 ):
-    return admin_service.get_admin_analytics(db, force_refresh=refresh)
+    return admin_service.get_admin_analytics(db, force_refresh=refresh, range_key=range)
 
 
 @router.get("/analytics/courses/{course_id}/learners")
@@ -114,6 +115,7 @@ def get_all_payments(
             "amount": p.amount,
             "currency": p.currency,
             "status": p.status,
+            "payment_type": p.payment_type or "course_enrollment",
             "created_at": p.created_at
         })
     return result

@@ -17,15 +17,34 @@ from typing import Optional
 from .. import models
 
 # ── In-Memory Analytics & Stats Cache ────────────────────────────────────────
-_analytics_cache: dict = {"data": None, "expires_at": 0.0}
+_analytics_cache: dict = {}
 _stats_cache: dict = {"data": None, "expires_at": 0.0}
 ANALYTICS_CACHE_TTL = 30.0  # 30 seconds
 STATS_CACHE_TTL = 15.0      # 15 seconds
 
 def invalidate_analytics_cache():
     """Clear cached analytics and stats on mutations."""
-    _analytics_cache["expires_at"] = 0.0
+    _analytics_cache.clear()
     _stats_cache["expires_at"] = 0.0
+
+
+def _month_expr(db: Session, col):
+    dialect = db.bind.dialect.name if db.bind else "postgresql"
+    if dialect == "sqlite":
+        return func.strftime("%Y-%m", col)
+    return func.to_char(col, "YYYY-MM")
+
+
+def _day_expr(db: Session, col):
+    dialect = db.bind.dialect.name if db.bind else "postgresql"
+    if dialect == "sqlite":
+        return func.strftime("%Y-%m-%d", col)
+    return func.to_char(col, "YYYY-MM-DD")
+
+
+def _shift_months(year: int, month: int, delta: int):
+    total = (year * 12 + (month - 1)) + delta
+    return total // 12, (total % 12) + 1
 
 
 # ── Admin Dashboard Stats ────────────────────────────────────────────────────
@@ -95,13 +114,29 @@ def get_admin_stats(db: Session, force_refresh: bool = False) -> dict:
 
 # ── Admin Analytics (Heavily Optimized) ──────────────────────────────────────
 
-def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
+def get_admin_analytics(db: Session, force_refresh: bool = False, range_key: str = "all") -> dict:
     """
     Comprehensive analytics with in-memory TTL caching and consolidated SQL queries.
+    Supports range_key in {"30d", "6m", "12m", "all"}.
     """
+    if range_key not in ("30d", "6m", "12m", "all"):
+        range_key = "all"
+
     now_mono = time.monotonic()
-    if not force_refresh and _analytics_cache["data"] is not None and now_mono < _analytics_cache["expires_at"]:
-        return _analytics_cache["data"]
+    cached = _analytics_cache.get(range_key)
+    if not force_refresh and cached is not None and now_mono < cached["expires_at"]:
+        return cached["data"]
+
+    now = datetime.utcnow()
+    since_date = None
+    if range_key == "30d":
+        since_date = now - timedelta(days=30)
+    elif range_key == "6m":
+        y, m = _shift_months(now.year, now.month, -5)
+        since_date = datetime(y, m, 1)
+    elif range_key == "12m":
+        y, m = _shift_months(now.year, now.month, -11)
+        since_date = datetime(y, m, 1)
 
     # ── 1. Summary Counts (Consolidated SQL aggregations) ───────────────
 
@@ -159,34 +194,62 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
         "assignment": lesson_type_counts.get("assignment", 0),
     }
 
-    # ── 2. Financials ────────────────────────────────────────────────────
-    financial_stats = db.query(
+    # ── 2. Financials (split Course Enrollment vs Paid Certificate) ──────
+    pay_query = db.query(
+        models.CoursePayment.payment_type,
         func.coalesce(func.sum(models.CoursePayment.amount), 0.0),
         func.count(models.CoursePayment.id),
     ).filter(
         models.CoursePayment.status == models.CoursePaymentStatus.SUCCESS
-    ).first()
+    )
+    if since_date is not None:
+        pay_query = pay_query.filter(models.CoursePayment.created_at >= since_date)
 
-    total_revenue = float(financial_stats[0])
-    total_paid_orders = financial_stats[1]
+    financial_rows = pay_query.group_by(models.CoursePayment.payment_type).all()
+
+    course_revenue = 0.0
+    course_paid_orders = 0
+    certificate_revenue = 0.0
+    certificate_paid_orders = 0
+    for p_type, amt, cnt in financial_rows:
+        if p_type == "certificate":
+            certificate_revenue += float(amt or 0.0)
+            certificate_paid_orders += int(cnt or 0)
+        else:
+            course_revenue += float(amt or 0.0)
+            course_paid_orders += int(cnt or 0)
+
+    total_revenue = course_revenue + certificate_revenue
+    total_paid_orders = course_paid_orders + certificate_paid_orders
 
     # ── 3. Enrollments & Completions ─────────────────────────────────────
-    total_enrollments = db.query(func.count(models.Enrollment.id)).scalar() or 0
-    total_certificates = db.query(func.count(models.Certificate.id)).filter(
+    enr_query = db.query(func.count(models.Enrollment.id))
+    cert_query = db.query(func.count(models.Certificate.id)).filter(
         models.Certificate.revoked_at.is_(None)
-    ).scalar() or 0
+    )
+    comp_query = db.query(func.count(models.LessonCompletion.id))
+    if since_date is not None:
+        enr_query = enr_query.filter(models.Enrollment.enrolled_at >= since_date)
+        cert_query = cert_query.filter(models.Certificate.issued_at >= since_date)
+        comp_query = comp_query.filter(models.LessonCompletion.completed_at >= since_date)
+
+    total_enrollments = enr_query.scalar() or 0
+    total_certificates = cert_query.scalar() or 0
     completion_rate = round((total_certificates / total_enrollments * 100), 1) if total_enrollments > 0 else 0.0
-    total_lesson_completions = db.query(func.count(models.LessonCompletion.id)).scalar() or 0
+    total_lesson_completions = comp_query.scalar() or 0
 
     # ── 4. Submissions & Grading (Consolidated 1 query) ───────────────────
-    sub_stats = db.query(
+    sub_query = db.query(
         models.Submission.status,
         func.count(models.Submission.id),
         func.sum(case((models.Submission.mcq_total > 0, models.Submission.mcq_score * 100.0 / models.Submission.mcq_total), else_=None)),
         func.count(case((models.Submission.mcq_total > 0, 1), else_=None)),
         func.sum(models.Submission.grade),
         func.count(models.Submission.grade),
-    ).group_by(models.Submission.status).all()
+    )
+    if since_date is not None:
+        sub_query = sub_query.filter(models.Submission.submitted_at >= since_date)
+    sub_stats = sub_query.group_by(models.Submission.status).all()
 
     total_submissions = 0
     submission_status_counts = {
@@ -213,91 +276,133 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
     avg_mcq_score_pct = round(total_mcq_sum / total_mcq_cnt, 1) if total_mcq_cnt > 0 else 0.0
     avg_subjective_grade = round(total_subj_sum / total_subj_cnt, 1) if total_subj_cnt > 0 else 0.0
 
-    # ── 5. Monthly Trends (Past 6 months) ────────────────────────────────
-    now = datetime.utcnow()
-    month_keys = []
-    for i in range(5, -1, -1):
-        year = now.year
-        month = now.month - i
-        while month <= 0:
-            month += 12
-            year -= 1
-        ym_str = f"{year:04d}-{month:02d}"
-        label = datetime(year, month, 1).strftime("%b %Y")
-        month_keys.append((ym_str, label))
+    # ── 5. Activity Trends (Timeframe-aware) ─────────────────────────────
+    if range_key == "30d":
+        bucket_keys = []
+        for i in range(29, -1, -1):
+            d_obj = (now - timedelta(days=i)).date()
+            bucket_keys.append((d_obj.strftime("%Y-%m-%d"), d_obj.strftime("%b %d")))
+        trend_first_date = now - timedelta(days=30)
+        pay_bucket_expr = _day_expr(db, models.CoursePayment.created_at)
+        enr_bucket_expr = _day_expr(db, models.Enrollment.enrolled_at)
+        cert_bucket_expr = _day_expr(db, models.Certificate.issued_at)
+        user_bucket_expr = _day_expr(db, models.User.created_at)
+    else:
+        if range_key == "6m":
+            months_back = 6
+        elif range_key == "12m":
+            months_back = 12
+        else:
+            # For "all", cover from earliest activity month (minimum 6 months, capped at 24 months)
+            earliest_candidates = [
+                db.query(func.min(models.CoursePayment.created_at)).scalar(),
+                db.query(func.min(models.Enrollment.enrolled_at)).scalar(),
+                db.query(func.min(models.User.created_at)).filter(models.User.role == models.UserRole.LEARNER).scalar(),
+            ]
+            earliest_dates = [dt for dt in earliest_candidates if dt is not None]
+            if earliest_dates:
+                earliest = min(earliest_dates)
+                diff_months = (now.year - earliest.year) * 12 + (now.month - earliest.month) + 1
+                months_back = max(6, min(24, diff_months))
+            else:
+                months_back = 6
 
-    first_ym = month_keys[0][0]
-    first_year, first_month = int(first_ym[:4]), int(first_ym[5:])
-    first_date = datetime(first_year, first_month, 1)
+        bucket_keys = []
+        for i in range(months_back - 1, -1, -1):
+            y, m = _shift_months(now.year, now.month, -i)
+            bucket_keys.append((f"{y:04d}-{m:02d}", datetime(y, m, 1).strftime("%b %Y")))
+
+        first_ym = bucket_keys[0][0]
+        trend_first_date = datetime(int(first_ym[:4]), int(first_ym[5:]), 1)
+        pay_bucket_expr = _month_expr(db, models.CoursePayment.created_at)
+        enr_bucket_expr = _month_expr(db, models.Enrollment.enrolled_at)
+        cert_bucket_expr = _month_expr(db, models.Certificate.issued_at)
+        user_bucket_expr = _month_expr(db, models.User.created_at)
 
     trend_map = {
-        ym: {"year_month": ym, "month": label, "revenue": 0.0, "enrollments": 0, "certificates": 0, "new_learners": 0, "cumulative_learners": 0}
-        for ym, label in month_keys
+        key: {
+            "year_month": key,
+            "month": label,
+            "revenue": 0.0,
+            "course_revenue": 0.0,
+            "certificate_revenue": 0.0,
+            "enrollments": 0,
+            "certificates": 0,
+            "new_learners": 0,
+            "cumulative_learners": 0,
+        }
+        for key, label in bucket_keys
     }
 
-    # Revenue by month (1 query)
-    revenue_by_month = db.query(
-        func.to_char(models.CoursePayment.created_at, 'YYYY-MM').label("ym"),
-        func.sum(models.CoursePayment.amount)
+    # Revenue by bucket & payment_type
+    revenue_by_bucket = db.query(
+        pay_bucket_expr.label("bk"),
+        models.CoursePayment.payment_type,
+        func.sum(models.CoursePayment.amount),
     ).filter(
         models.CoursePayment.status == models.CoursePaymentStatus.SUCCESS,
-        models.CoursePayment.created_at >= first_date
-    ).group_by("ym").all()
+        models.CoursePayment.created_at >= trend_first_date,
+    ).group_by("bk", models.CoursePayment.payment_type).all()
 
-    for ym, amt in revenue_by_month:
-        if ym in trend_map:
-            trend_map[ym]["revenue"] = round(float(amt or 0), 2)
+    for bk, p_type, amt in revenue_by_bucket:
+        if bk in trend_map:
+            val = float(amt or 0.0)
+            if p_type == "certificate":
+                trend_map[bk]["certificate_revenue"] = round(trend_map[bk]["certificate_revenue"] + val, 2)
+            else:
+                trend_map[bk]["course_revenue"] = round(trend_map[bk]["course_revenue"] + val, 2)
+            trend_map[bk]["revenue"] = round(trend_map[bk]["course_revenue"] + trend_map[bk]["certificate_revenue"], 2)
 
-    # Enrollments by month (1 query)
-    enrollments_by_month = db.query(
-        func.to_char(models.Enrollment.enrolled_at, 'YYYY-MM').label("ym"),
-        func.count(models.Enrollment.id)
+    # Enrollments by bucket
+    enrollments_by_bucket = db.query(
+        enr_bucket_expr.label("bk"),
+        func.count(models.Enrollment.id),
     ).filter(
-        models.Enrollment.enrolled_at >= first_date
-    ).group_by("ym").all()
+        models.Enrollment.enrolled_at >= trend_first_date
+    ).group_by("bk").all()
 
-    for ym, cnt in enrollments_by_month:
-        if ym in trend_map:
-            trend_map[ym]["enrollments"] = cnt
+    for bk, cnt in enrollments_by_bucket:
+        if bk in trend_map:
+            trend_map[bk]["enrollments"] = cnt
 
-    # Certificates by month (1 query)
-    certs_by_month = db.query(
-        func.to_char(models.Certificate.issued_at, 'YYYY-MM').label("ym"),
-        func.count(models.Certificate.id)
+    # Certificates by bucket
+    certs_by_bucket = db.query(
+        cert_bucket_expr.label("bk"),
+        func.count(models.Certificate.id),
     ).filter(
         models.Certificate.revoked_at.is_(None),
-        models.Certificate.issued_at >= first_date
-    ).group_by("ym").all()
+        models.Certificate.issued_at >= trend_first_date,
+    ).group_by("bk").all()
 
-    for ym, cnt in certs_by_month:
-        if ym in trend_map:
-            trend_map[ym]["certificates"] = cnt
+    for bk, cnt in certs_by_bucket:
+        if bk in trend_map:
+            trend_map[bk]["certificates"] = cnt
 
-    # New learners by month (1 query)
-    learners_by_month = db.query(
-        func.to_char(models.User.created_at, 'YYYY-MM').label("ym"),
-        func.count(models.User.id)
+    # New learners by bucket
+    learners_by_bucket = db.query(
+        user_bucket_expr.label("bk"),
+        func.count(models.User.id),
     ).filter(
         models.User.role == models.UserRole.LEARNER,
-        models.User.created_at >= first_date
-    ).group_by("ym").all()
+        models.User.created_at >= trend_first_date,
+    ).group_by("bk").all()
 
-    for ym, cnt in learners_by_month:
-        if ym in trend_map:
-            trend_map[ym]["new_learners"] = cnt
+    for bk, cnt in learners_by_bucket:
+        if bk in trend_map:
+            trend_map[bk]["new_learners"] = cnt
 
     # Cumulative learner growth
     base_prior_learners = db.query(func.count(models.User.id)).filter(
         models.User.role == models.UserRole.LEARNER,
-        models.User.created_at < first_date
+        models.User.created_at < trend_first_date,
     ).scalar() or 0
 
     running_learners = base_prior_learners
-    for ym, _ in month_keys:
-        running_learners += trend_map[ym]["new_learners"]
-        trend_map[ym]["cumulative_learners"] = running_learners
+    for bk, _ in bucket_keys:
+        running_learners += trend_map[bk]["new_learners"]
+        trend_map[bk]["cumulative_learners"] = running_learners
 
-    monthly_trends = [trend_map[ym] for ym, _ in month_keys]
+    monthly_trends = [trend_map[bk] for bk, _ in bucket_keys]
 
     # Daily registrations (past 14 days)
     daily_registrations = []
@@ -309,7 +414,7 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
 
     fourteen_days_ago = now - timedelta(days=14)
     daily_counts = db.query(
-        func.to_char(models.User.created_at, 'YYYY-MM-DD').label("d"),
+        _day_expr(db, models.User.created_at).label("d"),
         func.count(models.User.id)
     ).filter(
         models.User.role == models.UserRole.LEARNER,
@@ -355,16 +460,27 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
         .all()
     ) if course_ids else {}
 
-    course_payments_map = {}
+    course_payments_map = defaultdict(float)
+    course_enroll_rev_map = defaultdict(float)
+    course_cert_rev_map = defaultdict(float)
     if course_ids:
-        payment_rows = db.query(
+        pay_course_query = db.query(
             models.CoursePayment.course_id,
-            func.sum(models.CoursePayment.amount)
+            models.CoursePayment.payment_type,
+            func.sum(models.CoursePayment.amount),
         ).filter(
             models.CoursePayment.course_id.in_(course_ids),
-            models.CoursePayment.status == models.CoursePaymentStatus.SUCCESS
-        ).group_by(models.CoursePayment.course_id).all()
-        course_payments_map = {cid: float(amt or 0) for cid, amt in payment_rows}
+            models.CoursePayment.status == models.CoursePaymentStatus.SUCCESS,
+        )
+        if since_date is not None:
+            pay_course_query = pay_course_query.filter(models.CoursePayment.created_at >= since_date)
+        for cid, p_type, amt in pay_course_query.group_by(models.CoursePayment.course_id, models.CoursePayment.payment_type).all():
+            val = float(amt or 0.0)
+            course_payments_map[cid] += val
+            if p_type == "certificate":
+                course_cert_rev_map[cid] += val
+            else:
+                course_enroll_rev_map[cid] += val
 
     # Submissions per course (via assignments)
     course_submissions_map = defaultdict(int)
@@ -423,11 +539,15 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
             "status": c.status,
             "is_paid": bool(c.is_paid),
             "price": c.price or 0.0,
+            "is_certificate_paid": bool(c.is_certificate_paid),
+            "certificate_price": c.certificate_price or 0.0,
             "instructor_id": c.instructor_id,
             "instructor_name": instructor_map.get(c.instructor_id) or "SVARP GLOBAL ACADEMY",
             "instructor_email": instructor_email_map.get(c.instructor_id, "-"),
             "enrollments_count": enr_count,
             "revenue": round(rev, 2),
+            "course_revenue": round(course_enroll_rev_map.get(c.id, 0.0), 2),
+            "certificate_revenue": round(course_cert_rev_map.get(c.id, 0.0), 2),
             "certificates_count": cert_count,
             "completion_rate_pct": comp_pct,
             "submissions_count": course_submissions_map.get(c.id, 0),
@@ -480,6 +600,11 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
     # ── 8. Engagement & Leaderboards ─────────────────────────────────────
     top_enrolled_courses = course_analytics[:5]
     top_revenue_courses = sorted(course_analytics, key=lambda x: x["revenue"], reverse=True)[:5]
+    courses_needing_attention = sorted(
+        [c for c in course_analytics if c["status"] == models.CourseStatus.PUBLISHED and c["enrollments_count"] > 0],
+        key=lambda x: (x["completion_rate_pct"], -x["enrollments_count"]),
+    )[:5]
+    pending_reviews_count = submission_status_counts["submitted"] + submission_status_counts["under_review"]
 
     learner_completions = db.query(
         models.LessonCompletion.user_id,
@@ -518,9 +643,14 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
             })
 
     result = {
+        "range": range_key,
         "summary": {
             "total_revenue": round(total_revenue, 2),
+            "course_revenue": round(course_revenue, 2),
+            "certificate_revenue": round(certificate_revenue, 2),
             "total_paid_orders": total_paid_orders,
+            "course_paid_orders": course_paid_orders,
+            "certificate_paid_orders": certificate_paid_orders,
             "total_learners": total_learners,
             "total_instructors": total_instructors,
             "pending_applications": pending_applications,
@@ -537,6 +667,7 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
             "completion_rate": completion_rate,
             "total_lesson_completions": total_lesson_completions,
             "total_submissions": total_submissions,
+            "pending_reviews_count": pending_reviews_count,
             "submissions_by_status": submission_status_counts,
             "avg_mcq_score_pct": avg_mcq_score_pct,
             "avg_subjective_grade": avg_subjective_grade,
@@ -554,12 +685,15 @@ def get_admin_analytics(db: Session, force_refresh: bool = False) -> dict:
         "engagement": {
             "top_enrolled_courses": top_enrolled_courses,
             "top_revenue_courses": top_revenue_courses,
+            "courses_needing_attention": courses_needing_attention,
             "top_active_learners": top_active_learners
         }
     }
 
-    _analytics_cache["data"] = result
-    _analytics_cache["expires_at"] = now_mono + ANALYTICS_CACHE_TTL
+    _analytics_cache[range_key] = {
+        "data": result,
+        "expires_at": now_mono + ANALYTICS_CACHE_TTL,
+    }
     return result
 
 
