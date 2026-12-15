@@ -1,9 +1,11 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, Union
+import os
 import hashlib
 import time
 import logging
 import asyncio
+from dotenv import load_dotenv
 from jose import jwt, JWTError
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
@@ -11,9 +13,34 @@ from sqlalchemy.orm import Session
 from app.clients.user_portal_client import user_portal_client, ServiceError
 from . import schemas, models, database
 
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production")
+ALGORITHM = os.getenv("ALGORITHM", "HS256")
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
+
 logger = logging.getLogger("svarp-lms-auth")
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/v1/auth/token", auto_error=False)
+
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    """Create a locally signed JWT for OTP-authenticated LMS sessions."""
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + (
+        expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    )
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def decode_local_token(token: str) -> Optional[dict]:
+    """Verify and decode a locally signed LMS JWT. Returns None if not a valid local token."""
+    try:
+        return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        return None
 
 
 # ── In-Memory Auth Cache ─────────────────────────────────────────────────────
@@ -90,15 +117,20 @@ async def get_current_user(
 
     # ── 2. Cache Miss: Validate token & resolve user ─────────────────────────
     try:
-        # Quick JWT claims inspection
+        # Check locally signed JWT first (e.g. OTP login tokens)
+        local_claims = decode_local_token(token)
         claims = {}
-        try:
-            claims = jwt.get_unverified_claims(token)
-            exp = claims.get("exp")
-            if exp and time.time() > exp:
-                raise credentials_exception
-        except JWTError:
-            pass
+        if local_claims is not None:
+            claims = local_claims
+        else:
+            # Quick JWT claims inspection for portal-user tokens
+            try:
+                claims = jwt.get_unverified_claims(token)
+                exp = claims.get("exp")
+                if exp and time.time() > exp:
+                    raise credentials_exception
+            except JWTError:
+                pass
 
         sub = claims.get("sub")
         email = claims.get("email")

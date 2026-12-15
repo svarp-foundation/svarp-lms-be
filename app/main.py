@@ -14,6 +14,7 @@ from . import models, schemas, auth, database
 from .utils import STATIC_DIR, UPLOAD_DIR
 from .routers import admin, public, learner, media, auth as auth_router, course_payments, webhooks, instructor
 from .clients.user_portal_client import user_portal_client
+from .clients.email_client import email_client
 from .middleware.timing_middleware import TimingMiddleware
 
 # ── Structured Logging Configuration ─────────────────────────────────────────
@@ -32,8 +33,9 @@ models.Base.metadata.create_all(bind=database.engine)
 async def lifespan(app: FastAPI):
     # Startup
     yield
-    # Shutdown — close the persistent HTTP client
+    # Shutdown — close persistent HTTP clients
     await user_portal_client.close()
+    await email_client.close()
 
 
 app = FastAPI(title="SVARP GLOBAL ACADEMY API", lifespan=lifespan)

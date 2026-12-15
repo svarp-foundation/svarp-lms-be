@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional, Union
 from datetime import datetime
 from .models import UserRole, CourseStatus, LessonType, SubmissionStatus, QuestionType
@@ -12,6 +12,16 @@ class UserCreate(UserBase):
     role: Optional[str] = "learner"
     specialty: Optional[str] = None
     bio: Optional[str] = None
+    otp_code: Optional[str] = Field(None, min_length=6, max_length=6)
+
+class OTPGenerateSchema(BaseModel):
+    email: str
+    purpose: str = "login"
+
+class OTPVerifySchema(BaseModel):
+    email: str
+    otp_code: str = Field(..., min_length=6, max_length=6)
+    purpose: str = "login"
 
 class User(UserBase):
     id: Union[int, str]
