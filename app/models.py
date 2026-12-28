@@ -240,6 +240,15 @@ class Certificate(Base):
     issued_by = Column(String, ForeignKey("users.id"), nullable=True)
     verification_url = Column(String, nullable=True)
 
+    # Offline / manually issued certificate metadata (used when user_id/course_id are null)
+    recipient_name = Column(String, nullable=True)
+    recipient_email = Column(String, nullable=True)
+    course_title = Column(String, nullable=True)
+    signatory_name = Column(String, nullable=True)
+    progress = Column(Integer, nullable=True, default=100)
+    notes = Column(String, nullable=True)
+    source = Column(String, nullable=True, default="course")
+
     user = relationship("User", back_populates="certificates", foreign_keys=[user_id])
     course = relationship("Course")
 

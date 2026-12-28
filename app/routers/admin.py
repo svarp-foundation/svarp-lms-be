@@ -6,7 +6,7 @@ All business logic has been extracted to:
 - app.services.course_service (course CRUD, file parsing, submission review)
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, BackgroundTasks, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form, BackgroundTasks, Query, Response
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, distinct, desc
 from typing import List, Optional
@@ -1173,13 +1173,80 @@ async def bulk_enroll_users(
 
 # ── Certificate Management ───────────────────────────────────────────────────
 
-@router.get("/certificates", response_model=List[schemas.AdminCertificateOut])
+@router.get("/certificates", response_model=schemas.AdminPaginatedCertificatesOut)
 def list_all_certificates(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    status: str = Query("all"),
+    search: Optional[str] = Query(None),
     db: Session = Depends(database.get_db),
     current_user: models.User = Depends(auth.require_admin),
 ):
-    """List all generated certificates across the platform."""
-    return admin_service.list_certificates_with_details(db)
+    """List generated certificates with server-side pagination, status filter, and search."""
+    return admin_service.list_certificates_with_details(
+        db=db,
+        page=page,
+        page_size=page_size,
+        status_filter=status,
+        search=search,
+    )
+
+
+@router.post("/certificates/issue", response_model=schemas.AdminCertificateOut, status_code=status.HTTP_201_CREATED)
+def issue_offline_certificate(
+    payload: schemas.AdminIssueCertificateRequest,
+    db: Session = Depends(database.get_db),
+    current_user: models.User = Depends(auth.require_admin),
+):
+    """Issue and record an official certificate for an offline or custom training."""
+    if not payload.recipient_name or not payload.recipient_name.strip():
+        raise HTTPException(status_code=400, detail="Recipient name is required.")
+    if not payload.course_title or not payload.course_title.strip():
+        raise HTTPException(status_code=400, detail="Certification / course title is required.")
+
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
+    return admin_service.issue_manual_certificate(
+        db=db,
+        recipient_name=payload.recipient_name,
+        course_title=payload.course_title,
+        admin_id=current_user.id,
+        frontend_url=frontend_url,
+        signatory_name=payload.signatory_name,
+        issued_at=payload.issued_at,
+        recipient_email=payload.recipient_email,
+        pass_with_honour=True if payload.pass_with_honour is None else payload.pass_with_honour,
+        notes=payload.notes,
+    )
+
+
+@router.post("/certificates/bulk-issue", response_model=schemas.AdminBulkCertificateResult, status_code=status.HTTP_201_CREATED)
+async def bulk_issue_offline_certificates(
+    file: UploadFile = File(...),
+    default_course_title: Optional[str] = Form(None),
+    default_signatory_name: Optional[str] = Form("Mr. Vikash Kumar"),
+    default_issued_at: Optional[str] = Form(None),
+    default_pass_with_honour: bool = Form(True),
+    default_notes: Optional[str] = Form(None),
+    db: Session = Depends(database.get_db),
+    current_user: models.User = Depends(auth.require_admin),
+):
+    """Bulk issue and persist offline certificates from an uploaded CSV spreadsheet."""
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="File must be a CSV (.csv)")
+
+    content = await file.read()
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
+    return admin_service.bulk_issue_manual_certificates(
+        db=db,
+        csv_bytes=content,
+        admin_id=current_user.id,
+        frontend_url=frontend_url,
+        default_course_title=default_course_title,
+        default_signatory_name=default_signatory_name,
+        default_issued_at=default_issued_at,
+        default_pass_with_honour=default_pass_with_honour,
+        default_notes=default_notes,
+    )
 
 
 @router.post("/certificates/{certificate_id}/revoke")
@@ -1206,7 +1273,22 @@ def revoke_certificate(
     )
     db.add(log)
     db.commit()
+    admin_service.invalidate_analytics_cache()
     return {"message": f"Certificate {cert.certificate_code} revoked successfully."}
+
+
+@router.delete("/certificates/{certificate_id}", status_code=status.HTTP_200_OK)
+def delete_revoked_certificate(
+    certificate_id: int,
+    db: Session = Depends(database.get_db),
+    current_user: models.User = Depends(auth.require_admin),
+):
+    """Permanently delete a certificate that has already been revoked."""
+    return admin_service.delete_revoked_certificate(
+        db=db,
+        certificate_id=certificate_id,
+        admin_id=current_user.id,
+    )
 
 
 @router.post("/certificates/sample")

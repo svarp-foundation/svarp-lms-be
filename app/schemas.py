@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 from datetime import datetime
 from .models import UserRole, CourseStatus, LessonType, SubmissionStatus, QuestionType
 
@@ -307,22 +307,57 @@ class SampleCertificateRequest(BaseModel):
     include_syllabus: Optional[bool] = False
 
 
+class AdminIssueCertificateRequest(BaseModel):
+    recipient_name: str
+    course_title: str
+    signatory_name: Optional[str] = "Mr. Vikash Kumar"
+    issued_at: Optional[str] = None
+    recipient_email: Optional[str] = None
+    pass_with_honour: Optional[bool] = True
+    notes: Optional[str] = None
+
+
 class AdminCertificateOut(BaseModel):
     id: int
-    user_id: Union[int, str]
+    user_id: Optional[Union[int, str]] = None
     student_name: str
     student_email: str
-    course_id: int
+    course_id: Optional[int] = None
     course_title: str
     certificate_code: str
     issued_at: Optional[datetime] = None
     pdf_url: Optional[str] = None
     revoked_at: Optional[datetime] = None
     revoked_reason: Optional[str] = None
+    signatory_name: Optional[str] = None
+    notes: Optional[str] = None
+    source: Optional[str] = "course"
     status: str
 
     class Config:
         orm_mode = True
+
+
+class AdminBulkCertificateResult(BaseModel):
+    created_count: int
+    skipped_count: int
+    errors: List[str] = []
+    certificates: List[AdminCertificateOut] = []
+
+
+class AdminCertificateCounts(BaseModel):
+    all: int = 0
+    active: int = 0
+    revoked: int = 0
+
+
+class AdminPaginatedCertificatesOut(BaseModel):
+    items: List[AdminCertificateOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    counts: AdminCertificateCounts
 
 class QuizQuestionOut(BaseModel):
     question: str

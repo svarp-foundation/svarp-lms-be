@@ -86,17 +86,22 @@ def verify_certificate(certificate_code: str, db: Session = Depends(database.get
     if cert.revoked_at:
         status_text = "Revoked"
         
-    # Fetch profile picture from SVARP Admin API
+    # Fetch profile picture from SVARP Admin API when email is available
     profile_picture_url = None
-    user_data = utils.fetch_user_membership(cert.user.email)
-    if user_data:
-        profile_path = user_data.get("profile_picture_path")
-        if profile_path:
-            profile_picture_url = f"{utils.SVARP_ADMIN_BASE_URL}{profile_path}"
+    lookup_email = cert.recipient_email or (cert.user.email if cert.user else None)
+    if lookup_email:
+        user_data = utils.fetch_user_membership(lookup_email)
+        if user_data:
+            profile_path = user_data.get("profile_picture_path")
+            if profile_path:
+                profile_picture_url = f"{utils.SVARP_ADMIN_BASE_URL}{profile_path}"
+
+    student_name = cert.recipient_name or (cert.user.full_name if cert.user else "Learner")
+    course_title = cert.course_title or (cert.course.title if cert.course else "Training Program")
 
     return schemas.PublicCertificateVerification(
-        student_name=cert.user.full_name,
-        course_title=cert.course.title,
+        student_name=student_name,
+        course_title=course_title,
         issue_date=cert.issued_at,
         status=status_text,
         certificate_code=cert.certificate_code,

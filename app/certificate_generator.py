@@ -10,7 +10,6 @@ from reportlab.lib.units import inch, cm
 from reportlab.lib.utils import ImageReader
 from reportlab.lib import colors
 from dotenv import load_dotenv
-
 # Load .env from backend folder root
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -104,7 +103,8 @@ def generate_certificate_bytes(
     frontend_url: str = DEFAULT_FRONTEND_URL,
     progress: int = 100,
     modules: list = None,
-    signatory_name: str = "Mr. Vikash Kumar"
+    signatory_name: str = "Mr. Vikash Kumar",
+    issued_date: datetime = None,
 ) -> bytes:
     """
     Generates a premium DESIGNER PDF certificate dynamically, matching the frontend's layout perfectly.
@@ -283,7 +283,8 @@ def generate_certificate_bytes(
     # ID and Date (Bottom Left)
     c.setFillColor(colors.HexColor("#9ca3af")) # gray-400
     c.setFont("Helvetica-Bold", 9)
-    current_date = datetime.now().strftime("%B %d, %Y")
+    effective_date = issued_date if isinstance(issued_date, datetime) else datetime.now()
+    current_date = effective_date.strftime("%B %d, %Y")
     
     c.drawString(60, 60, f"ID: {cert_code}")
     c.drawString(60, 45, f"DATE: {current_date}")

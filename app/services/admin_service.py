@@ -7,9 +7,13 @@ Replaces the monolithic inlined queries in admin.py with:
 - joinedload for eager relationship loading
 """
 
+import csv
+import io
+import math
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from fastapi import HTTPException
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, distinct, desc, extract, case, and_, or_
 from typing import Optional
@@ -235,7 +239,14 @@ def get_admin_analytics(db: Session, force_refresh: bool = False, range_key: str
 
     total_enrollments = enr_query.scalar() or 0
     total_certificates = cert_query.scalar() or 0
-    completion_rate = round((total_certificates / total_enrollments * 100), 1) if total_enrollments > 0 else 0.0
+    course_certificates_for_rate = (
+        cert_query.filter(models.Certificate.course_id.isnot(None)).scalar() or 0
+    )
+    completion_rate = (
+        round((course_certificates_for_rate / total_enrollments * 100), 1)
+        if total_enrollments > 0
+        else 0.0
+    )
     total_lesson_completions = comp_query.scalar() or 0
 
     # ── 4. Submissions & Grading (Consolidated 1 query) ───────────────────
@@ -1810,41 +1821,374 @@ def list_submissions_with_details(
     return result
 
 
-def list_certificates_with_details(db: Session) -> list:
+def _serialize_admin_certificate(cert: models.Certificate) -> dict:
+    """Convert a Certificate ORM object into an AdminCertificateOut-compatible dict."""
+    student_name = (
+        cert.recipient_name
+        or (cert.user.full_name if cert.user and cert.user.full_name else None)
+        or "Unknown Learner"
+    )
+    student_email = (
+        cert.recipient_email
+        or (cert.user.email if cert.user and cert.user.email else None)
+        or "—"
+    )
+    course_title = (
+        cert.course_title
+        or (cert.course.title if cert.course and cert.course.title else None)
+        or "Unknown Course"
+    )
+    source = cert.source or ("offline" if cert.course_id is None else "course")
+    return {
+        "id": cert.id,
+        "user_id": cert.user_id,
+        "student_name": student_name,
+        "student_email": student_email,
+        "course_id": cert.course_id,
+        "course_title": course_title,
+        "certificate_code": cert.certificate_code,
+        "issued_at": cert.issued_at,
+        "pdf_url": cert.pdf_url or f"/media/{cert.certificate_code}.pdf",
+        "revoked_at": cert.revoked_at,
+        "revoked_reason": cert.revoked_reason,
+        "signatory_name": cert.signatory_name,
+        "notes": cert.notes,
+        "source": source,
+        "status": "revoked" if cert.revoked_at else "active",
+    }
+
+
+def _parse_issue_datetime(date_str: Optional[str]) -> datetime:
+    """Parse optional YYYY-MM-DD or ISO datetime string into timezone-aware UTC datetime."""
+    if not date_str or not str(date_str).strip():
+        return datetime.now(timezone.utc)
+    raw = str(date_str).strip()
+    try:
+        if len(raw) == 10:
+            return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed
+    except ValueError:
+        return datetime.now(timezone.utc)
+
+
+def _create_offline_certificate_record(
+    db: Session,
+    recipient_name: str,
+    course_title: str,
+    admin_id: str,
+    frontend_url: str = "http://localhost:5173",
+    signatory_name: Optional[str] = None,
+    issued_at: Optional[str] = None,
+    recipient_email: Optional[str] = None,
+    pass_with_honour: bool = True,
+    notes: Optional[str] = None,
+) -> models.Certificate:
+    """Build and stage an offline Certificate ORM record without committing."""
+    from .. import certificate_generator
+
+    cert_code = certificate_generator.generate_certificate_code()
+    clean_signatory = (
+        signatory_name.strip()
+        if signatory_name and signatory_name.strip()
+        else "Mr. Vikash Kumar"
+    )
+    clean_email = recipient_email.strip() if recipient_email and recipient_email.strip() else None
+    clean_notes = notes.strip() if notes and notes.strip() else None
+    issued_dt = _parse_issue_datetime(issued_at)
+
+    cert = models.Certificate(
+        user_id=None,
+        course_id=None,
+        issued_at=issued_dt,
+        certificate_code=cert_code,
+        pdf_url=f"/media/{cert_code}.pdf",
+        verification_url=f"{frontend_url.rstrip('/')}/global-academy/verify/{cert_code}",
+        issued_by=str(admin_id) if admin_id is not None else None,
+        recipient_name=recipient_name.strip(),
+        recipient_email=clean_email,
+        course_title=course_title.strip(),
+        signatory_name=clean_signatory,
+        progress=100 if pass_with_honour else 70,
+        notes=clean_notes,
+        source="offline",
+    )
+    db.add(cert)
+    return cert
+
+
+def list_certificates_with_details(
+    db: Session,
+    page: int = 1,
+    page_size: int = 20,
+    status_filter: str = "all",
+    search: Optional[str] = None,
+) -> dict:
     """
-    List all generated certificates across the platform with eager-loaded
-    learner and course metadata, ordered by most recently issued first.
+    List generated certificates with server-side pagination, status filtering,
+    and SQL search across certificate code, learner, and course/training title.
     """
+    counts_row = db.query(
+        func.count(models.Certificate.id).label("all_cnt"),
+        func.sum(case((models.Certificate.revoked_at.is_(None), 1), else_=0)).label("active_cnt"),
+        func.sum(case((models.Certificate.revoked_at.isnot(None), 1), else_=0)).label("revoked_cnt"),
+    ).first()
+
+    counts = {
+        "all": int(counts_row.all_cnt or 0) if counts_row else 0,
+        "active": int(counts_row.active_cnt or 0) if counts_row else 0,
+        "revoked": int(counts_row.revoked_cnt or 0) if counts_row else 0,
+    }
+
+    query = db.query(models.Certificate)
+
+    normalized_status = (status_filter or "all").strip().lower()
+    if normalized_status == "active":
+        query = query.filter(models.Certificate.revoked_at.is_(None))
+    elif normalized_status == "revoked":
+        query = query.filter(models.Certificate.revoked_at.isnot(None))
+
+    clean_search = search.strip() if search and search.strip() else None
+    if clean_search:
+        pattern = f"%{clean_search}%"
+        query = (
+            query.outerjoin(models.User, models.Certificate.user_id == models.User.id)
+            .outerjoin(models.Course, models.Certificate.course_id == models.Course.id)
+            .filter(
+                or_(
+                    models.Certificate.certificate_code.ilike(pattern),
+                    models.Certificate.recipient_name.ilike(pattern),
+                    models.Certificate.recipient_email.ilike(pattern),
+                    models.Certificate.course_title.ilike(pattern),
+                    models.Certificate.notes.ilike(pattern),
+                    models.User.full_name.ilike(pattern),
+                    models.User.email.ilike(pattern),
+                    models.Course.title.ilike(pattern),
+                )
+            )
+        )
+
+    total = int(query.with_entities(func.count(models.Certificate.id)).scalar() or 0)
+    safe_page_size = max(1, min(int(page_size or 20), 100))
+    total_pages = max(1, math.ceil(total / safe_page_size)) if total > 0 else 1
+    safe_page = max(1, min(int(page or 1), total_pages))
+
     certs = (
-        db.query(models.Certificate)
-        .options(
+        query.options(
             joinedload(models.Certificate.user),
             joinedload(models.Certificate.course),
         )
         .order_by(models.Certificate.issued_at.desc(), models.Certificate.id.desc())
+        .offset((safe_page - 1) * safe_page_size)
+        .limit(safe_page_size)
         .all()
     )
 
-    result = []
-    for cert in certs:
-        student_name = cert.user.full_name if cert.user and cert.user.full_name else "Unknown Learner"
-        student_email = cert.user.email if cert.user and cert.user.email else "—"
-        course_title = cert.course.title if cert.course and cert.course.title else "Unknown Course"
-        result.append({
-            "id": cert.id,
-            "user_id": cert.user_id,
-            "student_name": student_name,
-            "student_email": student_email,
-            "course_id": cert.course_id,
-            "course_title": course_title,
-            "certificate_code": cert.certificate_code,
-            "issued_at": cert.issued_at,
-            "pdf_url": cert.pdf_url or f"/media/{cert.certificate_code}.pdf",
-            "revoked_at": cert.revoked_at,
-            "revoked_reason": cert.revoked_reason,
-            "status": "revoked" if cert.revoked_at else "active",
-        })
-    return result
+    return {
+        "items": [_serialize_admin_certificate(cert) for cert in certs],
+        "total": total,
+        "page": safe_page,
+        "page_size": safe_page_size,
+        "total_pages": total_pages,
+        "counts": counts,
+    }
+
+
+def delete_revoked_certificate(
+    db: Session,
+    certificate_id: int,
+    admin_id: str,
+) -> dict:
+    """
+    Permanently delete a certificate record.
+    Only certificates that have already been revoked may be deleted.
+    """
+    cert = (
+        db.query(models.Certificate)
+        .options(joinedload(models.Certificate.user))
+        .filter(models.Certificate.id == certificate_id)
+        .first()
+    )
+    if not cert:
+        raise HTTPException(status_code=404, detail="Certificate not found")
+
+    if cert.revoked_at is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Only revoked certificates can be permanently deleted. Revoke the certificate first.",
+        )
+
+    cert_code = cert.certificate_code
+    recipient = cert.recipient_name or (cert.user.full_name if cert.user else "Unknown")
+
+    db.delete(cert)
+    db.add(
+        models.AuditLog(
+            admin_id=str(admin_id),
+            action_type="delete_certificate",
+            target_entity=f"Certificate {cert_code} ({recipient})",
+        )
+    )
+    db.commit()
+    invalidate_analytics_cache()
+    return {"message": f"Certificate {cert_code} permanently deleted."}
+
+
+def issue_manual_certificate(
+    db: Session,
+    recipient_name: str,
+    course_title: str,
+    admin_id: str,
+    frontend_url: str = "http://localhost:5173",
+    signatory_name: Optional[str] = None,
+    issued_at: Optional[str] = None,
+    recipient_email: Optional[str] = None,
+    pass_with_honour: bool = True,
+    notes: Optional[str] = None,
+) -> dict:
+    """Issue and persist a single offline certificate record."""
+    cert = _create_offline_certificate_record(
+        db=db,
+        recipient_name=recipient_name,
+        course_title=course_title,
+        admin_id=admin_id,
+        frontend_url=frontend_url,
+        signatory_name=signatory_name,
+        issued_at=issued_at,
+        recipient_email=recipient_email,
+        pass_with_honour=pass_with_honour,
+        notes=notes,
+    )
+    db.flush()
+
+    db.add(
+        models.AuditLog(
+            admin_id=str(admin_id),
+            action_type="issue_offline_certificate",
+            target_entity=f"Certificate {cert.certificate_code} ({cert.recipient_name})",
+        )
+    )
+    db.commit()
+    db.refresh(cert)
+    invalidate_analytics_cache()
+    return _serialize_admin_certificate(cert)
+
+
+def bulk_issue_manual_certificates(
+    db: Session,
+    csv_bytes: bytes,
+    admin_id: str,
+    frontend_url: str = "http://localhost:5173",
+    default_course_title: Optional[str] = None,
+    default_signatory_name: Optional[str] = None,
+    default_issued_at: Optional[str] = None,
+    default_pass_with_honour: bool = True,
+    default_notes: Optional[str] = None,
+) -> dict:
+    """
+    Parse a CSV spreadsheet and issue offline certificates in bulk.
+    Supports flexible headers and optional default fallback values.
+    """
+    decoded = csv_bytes.decode("utf-8-sig", errors="replace")
+    reader = csv.DictReader(io.StringIO(decoded))
+    if not reader.fieldnames:
+        return {"created_count": 0, "skipped_count": 0, "errors": ["CSV file is empty or missing headers."], "certificates": []}
+
+    created_certs = []
+    errors = []
+    skipped_count = 0
+
+    for row_idx, raw_row in enumerate(reader, start=2):
+        # Normalize keys to lowercase stripped snake_case
+        row = {
+            (k or "").strip().lower().replace(" ", "_"): (v.strip() if isinstance(v, str) else "")
+            for k, v in raw_row.items()
+            if k is not None
+        }
+        if not any(row.values()):
+            continue
+
+        recipient_name = (
+            row.get("recipient_name")
+            or row.get("student_name")
+            or row.get("full_name")
+            or row.get("name")
+            or ""
+        )
+        course_title = (
+            row.get("course_title")
+            or row.get("certification_name")
+            or row.get("certificate_name")
+            or row.get("training_name")
+            or row.get("course")
+            or (default_course_title.strip() if default_course_title else "")
+        )
+
+        if not recipient_name:
+            skipped_count += 1
+            errors.append(f"Row {row_idx}: Missing recipient_name.")
+            continue
+        if not course_title:
+            skipped_count += 1
+            errors.append(f"Row {row_idx}: Missing course_title (and no default certification name provided).")
+            continue
+
+        signatory_name = (
+            row.get("signatory_name")
+            or row.get("signatory")
+            or default_signatory_name
+        )
+        issued_at = (
+            row.get("issued_at")
+            or row.get("issue_date")
+            or row.get("date")
+            or default_issued_at
+        )
+        recipient_email = row.get("recipient_email") or row.get("email") or None
+        notes = row.get("notes") or row.get("batch") or default_notes
+
+        honour_raw = row.get("pass_with_honour") or row.get("honour") or ""
+        if honour_raw:
+            pass_with_honour = honour_raw.lower() in ("true", "1", "yes", "y")
+        else:
+            pass_with_honour = bool(default_pass_with_honour)
+
+        cert = _create_offline_certificate_record(
+            db=db,
+            recipient_name=recipient_name,
+            course_title=course_title,
+            admin_id=admin_id,
+            frontend_url=frontend_url,
+            signatory_name=signatory_name,
+            issued_at=issued_at,
+            recipient_email=recipient_email,
+            pass_with_honour=pass_with_honour,
+            notes=notes,
+        )
+        created_certs.append(cert)
+
+    if created_certs:
+        db.flush()
+        db.add(
+            models.AuditLog(
+                admin_id=str(admin_id),
+                action_type="bulk_issue_offline_certificates",
+                target_entity=f"Issued {len(created_certs)} offline certificates",
+            )
+        )
+        db.commit()
+        for c in created_certs:
+            db.refresh(c)
+        invalidate_analytics_cache()
+
+    return {
+        "created_count": len(created_certs),
+        "skipped_count": skipped_count,
+        "errors": errors,
+        "certificates": [_serialize_admin_certificate(c) for c in created_certs],
+    }
 
 
 def generate_sample_certificate(
