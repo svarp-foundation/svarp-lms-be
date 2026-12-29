@@ -1,9 +1,10 @@
 import os
 import uuid
 from io import BytesIO
-from datetime import datetime
+from datetime import datetime, timedelta
 import qrcode
 import requests
+from PIL import Image, ImageDraw
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import landscape, letter
 from reportlab.lib.units import inch, cm
@@ -41,20 +42,58 @@ def get_certificate_logos():
                     pass
     return readers
 
+PRIMARY_GREEN = "#48823c"
+ACCENT_SLATE = "#1f3b45"
+AVATAR_BORDER_GREEN = "#8fc483"
+
+
+def _compute_expiry_date(issued_dt: datetime) -> datetime:
+    """Compute a 2-year certificate validity expiry date (issued + 2 years - 1 day)."""
+    try:
+        two_years_later = issued_dt.replace(year=issued_dt.year + 2)
+    except ValueError:
+        # Handle Feb 29 on leap years
+        two_years_later = issued_dt.replace(year=issued_dt.year + 2, day=28)
+    return two_years_later - timedelta(days=1)
+
+
 def generate_qr_code_bytes(cert_code: str, frontend_url: str = DEFAULT_FRONTEND_URL) -> bytes:
     verify_url = f"{frontend_url}/global-academy/verify/{cert_code}"
     qr = qrcode.QRCode(
-        version=1,
-        error_correction=qrcode.constants.ERROR_CORRECT_L,
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
         box_size=10,
-        border=4,
+        border=2,
     )
     qr.add_data(verify_url)
     qr.make(fit=True)
 
-    img = qr.make_image(fill_color="black", back_color="white")
+    qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGBA")
+
+    # Overlay SVARP logo in the center of the QR code
+    logo_path = os.path.join(BASE_DIR, "app", "static", "svarp-logo.png")
+    if os.path.exists(logo_path):
+        try:
+            logo = Image.open(logo_path).convert("RGBA")
+            qr_w, qr_h = qr_img.size
+            logo_max = int(qr_w * 0.24)
+            logo = logo.resize((logo_max, logo_max), Image.Resampling.LANCZOS)
+
+            pad = max(4, int(qr_w * 0.02))
+            bg_size = logo_max + pad * 2
+            bg = Image.new("RGBA", (bg_size, bg_size), (255, 255, 255, 0))
+            mask_draw = ImageDraw.Draw(bg)
+            mask_draw.ellipse([0, 0, bg_size - 1, bg_size - 1], fill=(255, 255, 255, 255))
+
+            pos_bg = ((qr_w - bg_size) // 2, (qr_h - bg_size) // 2)
+            pos_logo = ((qr_w - logo_max) // 2, (qr_h - logo_max) // 2)
+            qr_img.paste(bg, pos_bg, bg)
+            qr_img.paste(logo, pos_logo, logo)
+        except Exception:
+            pass
+
     qr_buffer = BytesIO()
-    img.save(qr_buffer, format="PNG")
+    qr_img.convert("RGB").save(qr_buffer, format="PNG")
     qr_buffer.seek(0)
     return qr_buffer.getvalue()
 
@@ -68,17 +107,17 @@ def draw_syllabus_page_template(c, width, height, course_title, cert_code, curre
     c.setLineWidth(2)
     c.rect(10, 10, width - 20, height - 20, fill=0, stroke=1)
     
-    # 2. Top Accent Bar (Primary Green)
-    c.setFillColor(colors.HexColor("#9bcf9b")) 
-    c.rect(0, height - 12, width, 12, fill=1, stroke=0)
+    # 2. Top Accent Bar (Forest Green)
+    c.setFillColor(colors.HexColor(PRIMARY_GREEN))
+    c.rect(0, height - 14, width, 14, fill=1, stroke=0)
     
     # 3. Header Section
-    c.setFillColor(colors.HexColor("#1f3b45")) # ACCENT_COLOR
+    c.setFillColor(colors.HexColor(ACCENT_SLATE))
     c.setFont("Helvetica-Bold", 22)
     c.drawString(60, height - 60, "Official Course Curriculum Syllabus")
     
     c.setFont("Helvetica-Bold", 12)
-    c.setFillColor(colors.HexColor("#9bcf9b")) # Primary Green
+    c.setFillColor(colors.HexColor(PRIMARY_GREEN))
     c.drawString(60, height - 80, f"Course Title: {course_title}")
     
     c.setFillColor(colors.HexColor("#9ca3af"))
@@ -87,7 +126,7 @@ def draw_syllabus_page_template(c, width, height, course_title, cert_code, curre
     
     # Page Number (Top Right)
     c.setFont("Helvetica-Bold", 10)
-    c.setFillColor(colors.HexColor("#1f3b45"))
+    c.setFillColor(colors.HexColor(ACCENT_SLATE))
     c.drawRightString(width - 60, height - 60, f"Page {page_num}")
     
     # Divider Line
@@ -107,10 +146,10 @@ def generate_certificate_bytes(
     issued_date: datetime = None,
 ) -> bytes:
     """
-    Generates a premium DESIGNER PDF certificate dynamically, matching the frontend's layout perfectly.
+    Generates a premium SVARP FOUNDATION PDF certificate dynamically.
     Also appends subsequent pages with the course syllabus if modules list is provided.
     """
-    # Use landscape for a more traditional certificate feel
+    # Use landscape for a traditional certificate layout
     page_size = landscape(letter)
     width, height = page_size
     
@@ -119,85 +158,43 @@ def generate_certificate_bytes(
     
     # ─── PAGE 1: CERTIFICATE OF ACHIEVEMENT ──────────────────────────────────
     
-    # 1. Background (Pure White as in Frontend container)
+    # 1. Background (Pure White)
     c.setFillColor(colors.white)
     c.rect(0, 0, width, height, fill=1, stroke=0)
     
-    # 1b. Subtle border (like the border-2 border-gray-100 in frontend)
-    c.setStrokeColor(colors.HexColor("#f3f4f6")) # gray-100
+    # 1b. Subtle border
+    c.setStrokeColor(colors.HexColor("#f3f4f6"))
     c.setLineWidth(2)
     c.rect(10, 10, width - 20, height - 20, fill=0, stroke=1)
     
-    # 2. Top Accent Bar (Primary Green)
-    c.setFillColor(colors.HexColor("#9bcf9b")) 
-    c.rect(0, height - 12, width, 12, fill=1, stroke=0)
+    # 2. Top Accent Bar (Forest Green)
+    c.setFillColor(colors.HexColor(PRIMARY_GREEN))
+    c.rect(0, height - 15, width, 15, fill=1, stroke=0)
     
-    # 3. Dynamic Watermark Background (Award Icon Placeholder)
-    c.setStrokeColor(colors.HexColor("#9bcf9b"))
-    c.setLineWidth(0.5)
-    c.setFillAlpha(0.05)
-    c.saveState()
-    c.translate(width/2, height/2)
-    c.rotate(12)
-    c.restoreState()
-    c.setFillAlpha(1.0) # Reset alpha
-    
-    # 4. Accreditation Logos Header Card Band
+    # 3. Accreditation Logos Pill Band
     logo_readers = get_certificate_logos()
     if logo_readers:
-        banner_y = height - 68
-        banner_h = 50
-        banner_w = width - 80
+        banner_h = 46
+        banner_y = height - 76
+        banner_w = width - 104
+        banner_x = 52
         c.setFillColor(colors.HexColor("#fbfcfd"))
-        c.setStrokeColor(colors.HexColor("#f1f5f9"))
-        c.setLineWidth(1)
-        c.roundRect(40, banner_y, banner_w, banner_h, 6, fill=1, stroke=1)
+        c.setStrokeColor(colors.HexColor("#e5e7eb"))
+        c.setLineWidth(0.8)
+        c.roundRect(banner_x, banner_y, banner_w, banner_h, banner_h / 2.0, fill=1, stroke=1)
         
-        logo_size = 40
+        logo_size = 34
         num_logos = len(logo_readers)
-        spacing = (banner_w - 40 - (num_logos * logo_size)) / max(num_logos - 1, 1)
-        start_x = 60
-        logo_y = banner_y + (banner_h - logo_size) / 2
+        inner_pad = 24
+        spacing = (banner_w - (inner_pad * 2) - (num_logos * logo_size)) / max(num_logos - 1, 1)
+        start_x = banner_x + inner_pad
+        logo_y = banner_y + (banner_h - logo_size) / 2.0
         
         for idx, reader in enumerate(logo_readers):
             lx = start_x + idx * (logo_size + spacing)
             c.drawImage(reader, lx, logo_y, width=logo_size, height=logo_size, mask='auto')
     
-    # 5. QR Code (Top Right)
-    verify_url = f"{frontend_url}/global-academy/verify/{cert_code}"
-    qr_bytes = generate_qr_code_bytes(cert_code, frontend_url)
-    qr_image_reader = ImageReader(BytesIO(qr_bytes))
-    
-    qr_size = 1.15 * inch
-    qr_box_y = height - qr_size - 140
-    c.saveState()
-    c.setStrokeColor(colors.HexColor("#f3f4f6"))
-    c.roundRect(width - qr_size - 60, qr_box_y, qr_size + 16, qr_size + 16, 10, fill=0, stroke=1)
-    c.drawImage(qr_image_reader, width - qr_size - 52, qr_box_y + 8, width=qr_size, height=qr_size)
-    c.restoreState()
-    
-    # 6. Header Section (Left)
-    c.setFillColor(colors.HexColor("#1f3b45")) # ACCENT_COLOR
-    c.setFont("Helvetica-Bold", 30)
-    c.drawString(60, height - 110, "Certificate of Achievement")
-    
-    c.setFont("Helvetica-Bold", 10)
-    c.setFillColor(colors.HexColor("#6b7280")) # gray-500
-    c.drawString(60, height - 128, "SVARP GLOBAL ACADEMY")
-    
-    # 7. Main Content Layout
-    
-    # 7a. "This is to certify that"
-    c.setFillColor(colors.HexColor("#6b7280"))
-    c.setFont("Helvetica-Oblique", 16)
-    c.drawCentredString(width / 2.0, height / 2.0 + 75, "This is to certify that")
-    
-    # 7b. Learner Name
-    c.setFillColor(colors.HexColor("#1f3b45"))
-    c.setFont("Helvetica-Bold", 38)
-    c.drawCentredString(width / 2.0, height / 2.0 + 30, student_name)
-    
-    # 7c. Profile Image (Circular)
+    # 4. Top-Left Circular Profile / Dummy Avatar
     profile_reader = None
     if profile_picture_url:
         try:
@@ -215,105 +212,153 @@ def generate_certificate_bytes(
             except Exception:
                 profile_reader = None
 
-    img_y = height / 2.0 - 75
-    img_size = 3.2 * cm
-    
+    img_size = 2.6 * cm
+    img_x = 54
+    img_y = height - 184
+    avatar_cx = img_x + img_size / 2.0
+    avatar_cy = img_y + img_size / 2.0
+
     c.saveState()
-    # Draw circular clipper
     p = c.beginPath()
-    p.circle(width/2, img_y + img_size/2, img_size/2)
+    p.circle(avatar_cx, avatar_cy, img_size / 2.0)
     c.clipPath(p, stroke=0, fill=0)
-    
+
     if profile_reader:
-        c.drawImage(profile_reader, width/2 - img_size/2, img_y, width=img_size, height=img_size)
+        c.drawImage(profile_reader, img_x, img_y, width=img_size, height=img_size)
     else:
         # Vector fallback user dummy avatar if static placeholder image is missing
-        center_x = width / 2.0
-        center_y = img_y + img_size / 2.0
         c.setFillColor(colors.HexColor("#f1f5f9"))
-        c.circle(center_x, center_y, img_size / 2.0, fill=1, stroke=0)
+        c.circle(avatar_cx, avatar_cy, img_size / 2.0, fill=1, stroke=0)
         c.setFillColor(colors.HexColor("#94a3b8"))
-        c.circle(center_x, center_y + img_size * 0.12, img_size * 0.165, fill=1, stroke=0)
+        c.circle(avatar_cx, avatar_cy + img_size * 0.12, img_size * 0.165, fill=1, stroke=0)
         c.ellipse(
-            center_x - img_size * 0.33,
-            center_y - img_size * 0.68,
-            center_x + img_size * 0.33,
-            center_y - img_size * 0.12,
+            avatar_cx - img_size * 0.33,
+            avatar_cy - img_size * 0.68,
+            avatar_cx + img_size * 0.33,
+            avatar_cy - img_size * 0.12,
             fill=1,
             stroke=0,
         )
+    c.restoreState()
+
+    c.setStrokeColor(colors.HexColor(AVATAR_BORDER_GREEN))
+    c.setLineWidth(2.5)
+    c.circle(avatar_cx, avatar_cy, img_size / 2.0, stroke=1, fill=0)
+
+    # 5. Top-Center Organization Header ("SVARP FOUNDATION" + Underline)
+    c.setFillColor(colors.HexColor(PRIMARY_GREEN))
+    c.setFont("Helvetica-Bold", 24)
+    c.drawCentredString(width / 2.0, height - 148, "SVARP FOUNDATION")
+    c.setStrokeColor(colors.HexColor(PRIMARY_GREEN))
+    c.setLineWidth(2)
+    c.line(width / 2.0 - 146, height - 160, width / 2.0 + 146, height - 160)
+
+    # 6. Top-Right QR Code Card (with centered SVARP logo)
+    qr_bytes = generate_qr_code_bytes(cert_code, frontend_url)
+    qr_image_reader = ImageReader(BytesIO(qr_bytes))
     
+    qr_size = 1.05 * inch
+    qr_pad = 8
+    qr_box_x = width - qr_size - 70
+    qr_box_y = height - 193
+    c.saveState()
+    c.setFillColor(colors.white)
+    c.setStrokeColor(colors.HexColor("#e5e7eb"))
+    c.setLineWidth(0.8)
+    c.roundRect(qr_box_x, qr_box_y, qr_size + qr_pad * 2, qr_size + qr_pad * 2, 8, fill=1, stroke=1)
+    c.drawImage(qr_image_reader, qr_box_x + qr_pad, qr_box_y + qr_pad, width=qr_size, height=qr_size)
     c.restoreState()
     
-    # Circle Border (4px border-primary/20)
-    c.setStrokeColor(colors.HexColor("#9bcf9b")) 
-    c.setLineWidth(3)
-    c.circle(width/2, img_y + img_size/2, img_size/2, stroke=1, fill=0)
+    # 7. Main Center Content Layout
     
-    # 7d. "has successfully completed"
+    # 7a. "This is to certify that"
     c.setFillColor(colors.HexColor("#6b7280"))
-    c.setFont("Helvetica", 13)
-    c.drawCentredString(width / 2.0, img_y - 25, "has successfully completed the course")
+    c.setFont("Helvetica-Oblique", 14)
+    c.drawCentredString(width / 2.0, height - 230, "This is to certify that")
     
-    # 7e. Course Title (With dynamic multi-line wrapping and font scaling)
-    c.setFillColor(colors.HexColor("#9bcf9b"))
+    # 7b. Learner Name (Bold Italic)
+    c.setFillColor(colors.HexColor(ACCENT_SLATE))
+    name_len = len(student_name or "")
+    name_font_size = 36 if name_len <= 24 else (30 if name_len <= 34 else 24)
+    c.setFont("Helvetica-BoldOblique", name_font_size)
+    c.drawCentredString(width / 2.0, height - 268, student_name)
+    
+    # 7c. "has successfully completed the course"
+    c.setFillColor(colors.HexColor("#6b7280"))
+    c.setFont("Helvetica", 12.5)
+    c.drawCentredString(width / 2.0, height - 304, "has successfully completed the course")
+    
+    # 7d. Course Title (Forest Green with dynamic multi-line wrapping)
+    c.setFillColor(colors.HexColor(PRIMARY_GREEN))
     import textwrap
 
     title_len = len(course_title)
     if title_len > 50:
         font_size = 18
         leading = 22
-        wrap_chars = 42
-    elif title_len > 35:
+        wrap_chars = 44
+    elif title_len > 32:
         font_size = 22
         leading = 26
         wrap_chars = 36
     else:
-        font_size = 28
-        leading = 32
+        font_size = 26
+        leading = 30
         wrap_chars = 30
 
     c.setFont("Helvetica-Bold", font_size)
-    title_lines = textwrap.wrap(course_title, width=wrap_chars)
+    title_lines = textwrap.wrap(course_title, width=wrap_chars) or [course_title]
     
-    current_title_y = img_y - 55
+    current_title_y = height - 336
+    last_line_y = current_title_y
     for line in title_lines:
         c.drawCentredString(width / 2.0, current_title_y, line)
+        last_line_y = current_title_y
         current_title_y -= leading
 
-    # 8. Honour Badge (if progress >= 75)
+    # 8. Honour Badge (Dark Slate Pill if progress >= 75)
     if progress >= 75:
-        c.setFillColor(colors.HexColor("#9bcf9b"))
-        c.setStrokeColor(colors.white)
-        c.setLineWidth(1)
-        badge_y = current_title_y - 15
-        c.roundRect(width/2 - 80, badge_y, 160, 22, 11, fill=1, stroke=1)
+        badge_y = last_line_y - 34
+        c.setFillColor(colors.HexColor(ACCENT_SLATE))
+        c.roundRect(width / 2.0 - 74, badge_y, 148, 22, 11, fill=1, stroke=0)
         c.setFillColor(colors.white)
-        c.setFont("Helvetica-Bold", 9)
-        c.drawCentredString(width/2, badge_y + 6, "PASS WITH HONOUR")
-    
-    # 8. Footer Section
-    # ID and Date (Bottom Left)
-    c.setFillColor(colors.HexColor("#9ca3af")) # gray-400
-    c.setFont("Helvetica-Bold", 9)
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawCentredString(width / 2.0, badge_y + 7.5, "PASS WITH HONOUR")
+        date_y = badge_y - 36
+    else:
+        date_y = last_line_y - 38
+
+    # 9. Issue Date, Expiry Date & Certificate ID (Centered)
     effective_date = issued_date if isinstance(issued_date, datetime) else datetime.now()
     current_date = effective_date.strftime("%B %d, %Y")
+    expiry_date_str = _compute_expiry_date(effective_date).strftime("%B %d, %Y")
+
+    c.setFillColor(colors.HexColor(ACCENT_SLATE))
+    c.setFont("Helvetica-Bold", 9.5)
+    c.drawCentredString(
+        width / 2.0,
+        date_y,
+        f"ISSUE DATE: {current_date}  |  EXPIRY DATE: {expiry_date_str}",
+    )
+
+    c.setFillColor(colors.HexColor("#6b7280"))
+    c.setFont("Helvetica-Bold", 9)
+    c.drawCentredString(width / 2.0, date_y - 24, f"ID: {cert_code}")
     
-    c.drawString(60, 60, f"ID: {cert_code}")
-    c.drawString(60, 45, f"DATE: {current_date}")
+    # 10. Signatory (Bottom Right)
+    signatory = signatory_name.strip() if (signatory_name and signatory_name.strip()) else ""
+    if signatory:
+        c.setFillColor(colors.HexColor(ACCENT_SLATE))
+        c.setFont("Helvetica-BoldOblique", 18)
+        c.drawCentredString(width - 146, 72, signatory)
     
-    # Signatory (Bottom Right)
-    signatory = signatory_name.strip() if (signatory_name and signatory_name.strip()) else "Mr. Vikash Kumar"
-    c.setFillColor(colors.HexColor("#1f3b45"))
-    c.setFont("Helvetica-BoldOblique", 24)
-    c.drawCentredString(width - 150, 70, signatory)
+    c.setStrokeColor(colors.HexColor("#94a3b8"))
+    c.setLineWidth(0.8)
+    c.line(width - 240, 64, width - 52, 64)
     
-    c.setStrokeColor(colors.HexColor("#d1d5db")) # gray-300
-    c.setLineWidth(0.5)
-    c.line(width - 250, 65, width - 50, 65)
-    
+    c.setFillColor(colors.HexColor(ACCENT_SLATE))
     c.setFont("Helvetica-Bold", 8)
-    c.drawCentredString(width - 150, 50, "AUTHORIZED SIGNATORY")
+    c.drawCentredString(width - 146, 50, "AUTHORIZED SIGNATORY")
     
     c.showPage()
     
