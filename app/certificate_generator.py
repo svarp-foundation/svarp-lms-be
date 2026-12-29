@@ -208,10 +208,10 @@ def generate_certificate_bytes(
             profile_reader = None
 
     if not profile_reader:
-        local_logo_path = os.path.join(BASE_DIR, "app", "static", "svarp-logo.png")
-        if os.path.exists(local_logo_path):
+        local_dummy_path = os.path.join(BASE_DIR, "app", "static", "user-dummy.png")
+        if os.path.exists(local_dummy_path):
             try:
-                profile_reader = ImageReader(local_logo_path)
+                profile_reader = ImageReader(local_dummy_path)
             except Exception:
                 profile_reader = None
 
@@ -227,8 +227,21 @@ def generate_certificate_bytes(
     if profile_reader:
         c.drawImage(profile_reader, width/2 - img_size/2, img_y, width=img_size, height=img_size)
     else:
-        c.setFillColor(colors.HexColor("#e5e7eb")) # bg-muted
-        c.circle(width/2, img_y + img_size/2, img_size/2, fill=1, stroke=0)
+        # Vector fallback user dummy avatar if static placeholder image is missing
+        center_x = width / 2.0
+        center_y = img_y + img_size / 2.0
+        c.setFillColor(colors.HexColor("#f1f5f9"))
+        c.circle(center_x, center_y, img_size / 2.0, fill=1, stroke=0)
+        c.setFillColor(colors.HexColor("#94a3b8"))
+        c.circle(center_x, center_y + img_size * 0.12, img_size * 0.165, fill=1, stroke=0)
+        c.ellipse(
+            center_x - img_size * 0.33,
+            center_y - img_size * 0.68,
+            center_x + img_size * 0.33,
+            center_y - img_size * 0.12,
+            fill=1,
+            stroke=0,
+        )
     
     c.restoreState()
     
